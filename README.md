@@ -1,4 +1,6 @@
-[banner.jpg]
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Morkotka/SleepGuard/main/banner.jpg" alt="SleepGuard Banner" width="100%" />
+</p>
 
 # SleepGuard
 
