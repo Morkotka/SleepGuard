@@ -55,8 +55,8 @@ public sealed class SystemMonitorService : IDisposable
     private PerformanceCounter? _diskCounter;
     private bool _diskCounterFailed;
 
-    private readonly List<PerformanceCounter> _gpuCounters = [];
-    private long _lastGpuRefreshTicks;
+    private PerformanceCounterCategory? _gpuCategory;
+    private InstanceDataCollection? _previousGpuSamples;
     private bool _gpuCounterFailed;
 
     public SystemSnapshot Sample(IReadOnlyList<string> whitelist, bool sampleGpu)
@@ -234,23 +234,23 @@ public sealed class SystemMonitorService : IDisposable
 
         try
         {
-            var now = Environment.TickCount64;
-            if (_gpuCounters.Count == 0 || now - _lastGpuRefreshTicks > 30000)
+            _gpuCategory ??= new PerformanceCounterCategory("GPU Engine");
+            // Read all instances at once so desktop counters cannot crowd out compute or encoding.
+            var samples = _gpuCategory.ReadCategory()["Utilization Percentage"];
+            var previous = _previousGpuSamples;
+            _previousGpuSamples = samples;
+            if (previous is null)
             {
-                RefreshGpuCounters();
-                _lastGpuRefreshTicks = now;
                 return 0;
             }
 
             double sum = 0;
-            foreach (var counter in _gpuCounters)
+            foreach (InstanceData instance in samples.Values)
             {
-                try
+                if (IsTrackedGpuEngine(instance.InstanceName) &&
+                    previous[instance.InstanceName] is { } prior)
                 {
-                    sum += counter.NextValue();
-                }
-                catch
-                {
+                    sum += CounterSample.Calculate(prior.Sample, instance.Sample);
                 }
             }
 
@@ -259,45 +259,26 @@ public sealed class SystemMonitorService : IDisposable
         catch
         {
             _gpuCounterFailed = true;
-            ClearGpuCounters();
+            _previousGpuSamples = null;
             return 0;
         }
     }
 
-    private void RefreshGpuCounters()
+    private static bool IsTrackedGpuEngine(string instanceName)
     {
-        ClearGpuCounters();
-        if (!PerformanceCounterCategory.Exists("GPU Engine"))
+        const string marker = "_engtype_";
+        var markerIndex = instanceName.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (markerIndex < 0)
         {
-            _gpuCounterFailed = true;
-            return;
+            return false;
         }
 
-        var category = new PerformanceCounterCategory("GPU Engine");
-        var instances = category.GetInstanceNames();
-        foreach (var instance in instances)
-        {
-            if (instance.Contains("engtype_3D", StringComparison.OrdinalIgnoreCase) ||
-                instance.Contains("engtype_VideoEncode", StringComparison.OrdinalIgnoreCase))
-            {
-                var counter = new PerformanceCounter("GPU Engine", "Utilization Percentage", instance);
-                _ = counter.NextValue();
-                _gpuCounters.Add(counter);
-                if (_gpuCounters.Count >= 24)
-                {
-                    break;
-                }
-            }
-        }
-    }
-
-    private void ClearGpuCounters()
-    {
-        foreach (var c in _gpuCounters)
-        {
-            c.Dispose();
-        }
-        _gpuCounters.Clear();
+        var engine = instanceName.AsSpan(markerIndex + marker.Length);
+        return engine.Equals("3D", StringComparison.OrdinalIgnoreCase) ||
+               engine.Equals("VideoEncode", StringComparison.OrdinalIgnoreCase) ||
+               engine.Equals("Video Codec Engine", StringComparison.OrdinalIgnoreCase) ||
+               engine.Equals("Compute", StringComparison.OrdinalIgnoreCase) ||
+               engine.StartsWith("Compute ", StringComparison.OrdinalIgnoreCase);
     }
 
     private double ReadNetworkMbps()
@@ -417,6 +398,6 @@ public sealed class SystemMonitorService : IDisposable
     public void Dispose()
     {
         _diskCounter?.Dispose();
-        ClearGpuCounters();
+        _previousGpuSamples = null;
     }
 }
